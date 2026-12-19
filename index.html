@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="ru">
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><title>
+    CineStudio
+  </title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: #090c11;
+      color: #e8edf5;
+      font: 14px system-ui;
+    }
+    body.output {
+      background: black;
+      overflow: hidden;
+    }
+    body.output canvas {
+      width: 100vw;
+      height: 100vh;
+    }
+    header,
+    nav,
+    .row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    header {
+      padding: 14px 20px;
+      background: #141921;
+      border-bottom: 1px solid #29313e;
+    }
+    strong {
+      font-size: 19px;
+      letter-spacing: -0.6px;
+    }
+    strong b {
+      color: #55dfbf;
+    }
+    small,
+    label {
+      color: #aab8ca;
+    }
+    small {
+      margin-left: auto;
+    }
+    main {
+      display: grid;
+      grid-template-columns: 230px minmax(0, 1fr);
+      gap: 14px;
+      padding: 14px;
+    }
+    section,
+    aside,
+    article {
+      background: #131922;
+      border: 1px solid #27303e;
+      border-radius: 12px;
+      padding: 13px;
+      min-width: 0;
+    }
+    section,
+    article,
+    nav {
+      margin-bottom: 12px;
+    }
+    h3 {
+      font-size: 12px;
+      letter-spacing: 1.6px;
+      margin: 0 0 12px;
+      color: #99aac0;
+    }
+    button,
+    input,
+    select {
+      background: #202a38;
+      color: #eef3fc;
+      border: 1px solid #354154;
+      border-radius: 7px;
+      padding: 8px;
+      max-width: 100%;
+      font: inherit;
+    }
+    input[type="number"] {
+      width: 88px;
+    }
+    button,
+    select {
+      cursor: pointer;
+    }
+    button:hover,
+    select:hover {
+      border-color: #82b6f9;
+    }
+    button.on,
+    .take {
+      background: #46d8b5;
+      color: #092922;
+      font-weight: 650;
+    }
+    button.red,
+    .red {
+      color: #ff6277;
+    }
+    aside button {
+      display: block;
+      width: 100%;
+      text-align: left;
+      margin: 5px 0;
+    }
+    .monitors {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+    canvas {
+      width: 100%;
+      display: block;
+      background: black;
+      touch-action: none;
+    }
+    #pv {
+      outline: 2px solid #46d8b5;
+      cursor: move;
+    }
+    #pg {
+      outline: 2px solid #fd5269;
+    }
+    #wall {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 10px;
+    }
+    figure {
+      margin: 0;
+      background: #202a38;
+      border-radius: 6px;
+      overflow: hidden;
+      cursor: pointer;
+    }
+    figcaption {
+      padding: 7px;
+      font: 12px monospace;
+    }
+    label {
+      display: inline-flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 12px;
+    }
+    #msg {
+      color: #ffc270;
+    }
+    hr {
+      border: none;
+      border-top: 1px solid #303948;
+      margin: 14px 0;
+    }
+    #editor {
+      display: flex;
+      gap: 8px;
+      align-items: end;
+      flex-wrap: wrap;
+    }
+    #editor hr {
+      width: 100%;
+      margin: 4px;
+    }
+    body.wall main {
+      display: block;
+    }
+    body.wall aside,
+    body.wall .monitors,
+    body.wall nav,
+    body.wall #tools {
+      display: none;
+    }
+    body.wall #wall {
+      grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr));
+    }
+    @media (max-width: 850px) {
+      main,
+      .monitors {
+        grid-template-columns: 1fr;
+      }
+      aside button {
+        display: inline-block;
+        width: auto;
+      }
+    }
+  </style>
+  <body>
+    <script src="./studio.js"></script>
+  </body>
+</html>
