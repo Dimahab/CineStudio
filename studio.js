@@ -337,10 +337,40 @@ function renderProgram(c) {
   }
   g.restore();
 }
-async function pull(c, f) {
+// A rectangular camera can hide lower layers only if it actually has a frame.
+function visibleCameras(scene) {
+  const ids=new Set(), covers=[];
+  for(let i=scene.layers.length-1;i>=0;i--){
+    const l=scene.layers[i];
+    if(!l.id||l.image||l.text!=null||l.alpha<=0||l.w<=0||l.h<=0)continue;
+    const left=Math.max(0,l.x),top=Math.max(0,l.y);
+    const right=Math.min(1,l.x+l.w),bottom=Math.min(1,l.y+l.h);
+    if(right<=left||bottom<=top)continue;
+    if(covers.some(r=>r.left<=left&&r.top<=top&&r.right>=right&&r.bottom>=bottom))continue;
+    ids.add(l.id);
+    if(l.alpha===1&&!l.mask&&!l.oval&&l.zoom>=1&&feeds.get(l.id)?.frame)
+      covers.push({left,top,right,bottom});
+  }
+  return ids;
+}
+let culling=localStorage.getItem("cine.culling")||"auto";
+const visibleTiles=new Set();
+const observer=ui?new IntersectionObserver(entries=>{
+  for(const entry of entries){
+    if(entry.isIntersecting)visibleTiles.add(entry.target);
+    else visibleTiles.delete(entry.target);
+  }
+}):null;
+function inView(element){
+  if(!element)return false;
+  if(document.fullscreenElement&&!document.fullscreenElement.contains(element))return false;
+  const r=element.getBoundingClientRect();
+  return r.width>0&&r.height>0&&r.right>0&&r.bottom>0&&r.left<innerWidth&&r.top<innerHeight;
+}
+async function pull(c, f, tier) {
   f.busy = true;
   try {
-    let r = await fromGame("/frame/" + c.id);
+    let r = await fromGame("/frame/" + c.id + (tier==="full"?"":"?tier="+tier));
     if (r.status === 200) {
       let frame = await createImageBitmap(await r.blob());
       f.frame?.close();
@@ -362,22 +392,56 @@ function paint(now) {
   lastPaint = now;
   let solo = path.startsWith("/camera/") ? Number(path.split("/")[2]) : path === "/clean" ? p.priority : 0;
   let source = path === "/composite" ? p.composite : p.program;
-  let needed = solo ? [solo] : source.layers.map((l) => l.id);
+  // CULL_START
+  if(ui && document.hidden)return;
+  const fullMode=ui&&culling==="all";
+  const paused=!solo&&path!=="/composite"&&(p.black||(p.freeze&&hasProgram));
+  const live=solo?new Set([solo]):paused||wall||(ui&&!inView($("#pg")))?new Set():visibleCameras(source);
+  const preview=ui&&!wall&&inView($("#pv"))?visibleCameras(p.draft):new Set();
   for (let c of p.cameras) {
-    if (!ui && !needed.includes(c.id)) continue;
+    const card=tiles.get(c.id);
+    const enlarged=card&&card===document.fullscreenElement;
+    const seen=card&&visibleTiles.has(card)&&(!document.fullscreenElement||enlarged||document.fullscreenElement===document.documentElement);
+    const tier=fullMode||live.has(c.id)||enlarged?"full":preview.has(c.id)?"preview":seen&&(wall||culling!=="eco")?(wall?"preview":"tile"):null;
+    if(!tier){
+      let cached=feeds.get(c.id);
+      if(cached?.frame && now-cached.last>2500){
+        cached.frame.close();
+        cached.frame=null;
+      }
+      if(card&&card.dataset.tier!=="sleep"){
+        card.dataset.tier="sleep";
+        card.lastChild.textContent=c.name+" · "+T("Сон","Sleep");
+        card.firstChild.getContext("2d").clearRect(0,0,400,225);
+        card.style.outline="";
+      }
+      continue;
+    }
+    const cap=Math.min(c.fps,tier==="tile"?4:tier==="preview"?12:p.fps);
+    // CULL_END
     if (!feeds.has(c.id)) feeds.set(c.id, { last: 0 });
     let f = feeds.get(c.id);
-    if (!f.busy && now - f.last >= 1000 / c.fps - 2) {
+    if (!f.busy && (tier!==f.tier || now - f.last >= 1000/cap-2)) {
       f.last = now;
-      pull(c, f);
+      f.tier=tier;
+      pull(c, f, tier);
     }
     if (Date.now() - f.time > 3000) {
       f.frame?.close();
       f.frame = null;
     }
     let tile = tiles.get(c.id);
-    if (tile) {
-      draw(tile.firstChild, { layers: [box(c.id)] });
+    if (tile && seen) {
+      if(tile.dataset.tier!==tier || tile.rendered!==f.frame){
+        tile.dataset.tier=tier;
+        tile.rendered=f.frame;
+        if(enlarged && tile.firstChild.width!==c.width){
+          tile.firstChild.width=c.width;tile.firstChild.height=c.height;
+        }else if(!enlarged && tile.firstChild.width!==400){
+          tile.firstChild.width=400;tile.firstChild.height=225;
+        }
+        draw(tile.firstChild, { layers: [box(c.id)] });
+      }
       tile.lastChild.textContent = c.name + "   ·   " + (f.frame ? f.rate + " FPS" : "—");
       tile.style.outline = p.program.layers.some((l) => l.id === c.id) ? "2px solid #ff5269" : "";
     }
@@ -607,6 +671,8 @@ function build() {
   nav.replaceChildren();
   w.replaceChildren();
   tiles.clear();
+  observer?.disconnect();
+  visibleTiles.clear();
   el("h3", a, T("КАМЕРЫ  /  F7", "CAMERAS  /  F7"));
   if (!p.cameras.length) el("p", a, T("Нажмите F7 в мире Minecraft", "Press F7 in Minecraft"));
   for (let c of p.cameras) {
@@ -626,6 +692,7 @@ function build() {
       copy("/camera/" + c.id);
     };
     tiles.set(c.id, tile);
+    observer?.observe(tile);
   }
   el("hr", a);
   el("h3", a, T("СЦЕНЫ", "SCENES"));
@@ -650,6 +717,18 @@ function build() {
     btn(a, "⧉  /" + s, () => copy("/" + s));
     btn(a, "↗  " + s, () => window.open(gameBase + "/" + s, "_blank", "popup,width=1280,height=720"));
   }
+  // CULL_CONTROL
+  if(!wall){
+    const l=el("label",nav,T("Кулинг","Culling"));
+    const mode=el("select",l);
+    mode.id="culling";
+    for(const [value,name] of [["auto",T("Авто","Auto")],["eco",T("Только эфир и Preview","Program & Preview")],["all",T("Все камеры","All cameras")]]){
+      el("option",mode,name).value=value;
+    }
+    mode.value=culling;
+    mode.onchange=()=>{culling=mode.value;localStorage.setItem("cine.culling",culling)};
+  }
+  // CULL_CONTROL_END
   btn(nav, "CUT", () => take("Cut"));
   btn(nav, "AUTO", () => take(p.effect));
   btn(nav, "TAKE", () => take("Cut"), "take");
@@ -961,6 +1040,8 @@ setInterval(() => {
   if (dirty && !saving) save();
 }, 1500);
 requestAnimationFrame(paint);
+
+
 
 
 }else{
@@ -1286,15 +1367,43 @@ function renderProgram(c) {
   }
   g.restore();
 }
+// A rectangular camera can hide lower layers only if it actually has a frame.
+function visibleCameras(scene) {
+  const ids=new Set(), covers=[];
+  for(let i=scene.layers.length-1;i>=0;i--){
+    const l=scene.layers[i];
+    if(!l.id||l.image||l.text!=null||l.alpha<=0||l.w<=0||l.h<=0)continue;
+    const left=Math.max(0,l.x),top=Math.max(0,l.y);
+    const right=Math.min(1,l.x+l.w),bottom=Math.min(1,l.y+l.h);
+    if(right<=left||bottom<=top)continue;
+    if(covers.some(r=>r.left<=left&&r.top<=top&&r.right>=right&&r.bottom>=bottom))continue;
+    ids.add(l.id);
+    if(l.alpha===1&&!l.mask&&!l.oval&&l.zoom>=1&&feeds.get(l.id)?.frame)
+      covers.push({left,top,right,bottom});
+  }
+  return ids;
+}
+let culling=localStorage.getItem("cine.culling")||"auto";
+const visibleTiles=new Set();
+const observer=ui?new IntersectionObserver(entries=>{
+  for(const entry of entries){
+    if(entry.isIntersecting)visibleTiles.add(entry.target);
+    else visibleTiles.delete(entry.target);
+  }
+}):null;
+function inView(element){
+  if(!element)return false;
+  if(document.fullscreenElement&&!document.fullscreenElement.contains(element))return false;
+  const r=element.getBoundingClientRect();
+  return r.width>0&&r.height>0&&r.right>0&&r.bottom>0&&r.left<innerWidth&&r.top<innerHeight;
+}
 function paint(now) {
   requestAnimationFrame(paint);
   if (!p || now - lastPaint < 1000 / p.fps - 1) return;
   lastPaint = now;
   let solo = path.startsWith("/camera/") ? Number(path.split("/")[2]) : path === "/clean" ? p.priority : 0;
   let source = path === "/composite" ? p.composite : p.program;
-  let needed = solo ? [solo] : source.layers.map((l) => l.id);
-  for (let c of p.cameras) {
-    if (!ui && !needed.includes(c.id)) continue;
+  for(let c of p.cameras){
     if (!feeds.has(c.id)) feeds.set(c.id, { last: 0 });
     let f = feeds.get(c.id);
     if(!f.frame||f.name!==c.name){
@@ -1309,7 +1418,16 @@ function paint(now) {
   }
   let tile = tiles.get(c.id);
     if (tile) {
-      draw(tile.firstChild, { layers: [box(c.id)] });
+      { const tier="layout",enlarged=false;
+        tile.dataset.tier=tier;
+        tile.rendered=f.frame;
+        if(enlarged && tile.firstChild.width!==c.width){
+          tile.firstChild.width=c.width;tile.firstChild.height=c.height;
+        }else if(!enlarged && tile.firstChild.width!==400){
+          tile.firstChild.width=400;tile.firstChild.height=225;
+        }
+        draw(tile.firstChild, { layers: [box(c.id)] });
+      }
       tile.lastChild.textContent = c.name + "   ·   " + T("Схема","Layout");
       tile.style.outline = p.program.layers.some((l) => l.id === c.id) ? "2px solid #ff5269" : "";
     }
@@ -1414,7 +1532,7 @@ function layout() {
   let h = $("header");
  btn(h,T("Подключить Minecraft","Connect Minecraft"),async()=>{if(dirty)await save(); if(!dirty&&!saving)location.assign(local+"/pair")},"take");
  btn(h,T("Локальный пульт ↗","Local studio ↗"),()=>window.open(local+"/studio","_blank","noopener"));
- let note=el("div",h,T("Редактор схем • Камеры обозначены цветом. Проект хранится в браузере. Для эфира запустите CineStudio 0.3.0, нажмите F6 в игре и подключите Minecraft на этом ПК.","Layout editor • Colors represent cameras. Projects stay in this browser. Start CineStudio 0.3.0 with F6 and connect Minecraft on this PC."));note.style.width="100%";note.style.color="#aac1d4";
+ let note=el("div",h,T("Редактор схем • Камеры обозначены цветом. Проект хранится в браузере. Для эфира запустите CineStudio 0.4.0, нажмите F6 в игре и подключите Minecraft на этом ПК.","Layout editor • Colors represent cameras. Projects stay in this browser. Start CineStudio 0.4.0 with F6 and connect Minecraft on this PC."));note.style.width="100%";note.style.color="#aac1d4";
   
   btn(h, "RU / EN", () => {
     localStorage.lang = ru ? "en" : "ru";
@@ -1542,6 +1660,8 @@ function build() {
   nav.replaceChildren();
   w.replaceChildren();
   tiles.clear();
+  observer?.disconnect();
+  visibleTiles.clear();
   el("h3",a,T("КАМЕРЫ","CAMERAS"));btn(a,T("+ Камера","+ Camera"),()=>{p.cameras.push(makeCam(p.cameras.reduce((n,c)=>Math.max(c.id,n),0)+1));change();build()});
  for (let c of p.cameras) {
     let select = () => {
@@ -1560,6 +1680,7 @@ function build() {
       copy("/camera/" + c.id);
     };
     tiles.set(c.id, tile);
+    observer?.observe(tile);
   }
   el("hr", a);
   el("h3", a, T("СЦЕНЫ", "SCENES"));
@@ -1858,6 +1979,8 @@ setInterval(() => {
   if (dirty && !saving) save();
 }, 1500);
 requestAnimationFrame(paint);
+
+
 
 
 }
