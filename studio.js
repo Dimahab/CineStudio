@@ -92,7 +92,7 @@ function change() {
   timer = setTimeout(save, 160);
 }
 async function save() {
-  if (saving || !dirty) return;
+  if (pilot || saving || !dirty) return;
   saving = true;
   dirty = false;
   try {
@@ -140,21 +140,24 @@ function normalize(data) {
   if (!data.draft && x.cameras.length) x.draft.layers = [box(x.cameras[0].id)];
   return x;
 }
+let assetToken=null;
 async function refresh() {
-  if (dirty || saving || drag) return;
+  if (pilot || dirty || saving || drag) return;
   try {
-    let r = await fromGame("/state", { headers: { "If-None-Match": ver } });
+    let r = await fromGame("/state", { headers: { "If-None-Match": ver, ...(!ui && assetToken ? {"X-Assets":assetToken} : {}) } });
     if (r.status === 304) { connection(true);
       error("");
       return;
     }
     if (!r.ok) throw Error();
     let data = await r.json();
-    if (dirty || saving || drag) return;
+    if (pilot || dirty || saving || drag) return;
     connection(true); ver = r.headers.get("X-Version");
+    const token=r.headers.get("X-Assets");
+    if(!ui && token && token===assetToken && !data.images && p) data.images=p.images;
+    else { assets.clear(); cutouts.clear(); }
+    assetToken=token;
     p = normalize(data);
-    assets.clear();
-    cutouts.clear();
     for (let [id, f] of feeds)
       if (!p.cameras.some((c) => c.id === id)) {
         f.frame?.close();
@@ -168,6 +171,7 @@ async function refresh() {
 function image(id) {
   if (!assets.has(id) && /^data:image\/png;base64,/.test(p.images[id])) {
     let a = new Image();
+    a.onload=()=>drawRevision++;
     a.src = p.images[id];
     assets.set(id, a);
   }
@@ -265,9 +269,10 @@ function draw(c, s) {
             g.restore();
             continue;
           }
-          scratch.width = Math.max(1, Math.round(w));
-          scratch.height = Math.max(1, Math.round(h));
+          const sw=Math.max(1,Math.round(w)), sh=Math.max(1,Math.round(h));
+          if(scratch.width!==sw || scratch.height!==sh){ scratch.width=sw; scratch.height=sh; }
           ctx = scratch.getContext("2d");
+          ctx.clearRect(0,0,sw,sh);
           x = y = 0;
         }
         ctx.save();
@@ -293,10 +298,11 @@ function draw(c, s) {
 const scratch = canvas(1, 1),
   stage = canvas(1, 1);
 let shown,
-  hasProgram = false;
+  hasProgram = false, drawRevision=0, shownRevision=-1, shownProgram=null, shownCanvas=null;
 function renderProgram(c) {
   if (p.black) {
     hasProgram = false;
+    shownProgram=null;
     draw(c, scene());
     return;
   }
@@ -308,16 +314,21 @@ function renderProgram(c) {
     start = performance.now();
     shown = p.take;
   }
-  draw(stage, p.program);
   let g = c.getContext("2d"),
     W = c.width,
     H = c.height,
     t = Math.min(1, (performance.now() - start) / Math.max(1, p.duration));
   if (!previous || t >= 1 || p.transition === "Cut") {
-    g.drawImage(stage, 0, 0);
+    // OBS can repaint at 60 Hz even when the game has no new picture yet.
+    if(!ui && !previous && shownProgram===p.program && shownCanvas===c && shownRevision===drawRevision) return;
+    draw(c,p.program);
+    shownProgram=p.program;
+    shownCanvas=c;
+    shownRevision=drawRevision;
     previous = null;
     return;
   }
+  draw(stage,p.program);
   g.save();
   g.drawImage(previous, 0, 0);
   if (p.transition === "Slide") g.drawImage(stage, (1 - t) * W, 0);
@@ -377,12 +388,14 @@ async function pull(c, f, tier) {
       let frame = await createImageBitmap(await r.blob());
       f.frame?.close();
       f.frame = frame;
+      drawRevision++;
       f.version = r.headers.get("X-Version");
       f.rate = r.headers.get("X-FPS");
       f.time = Date.now();
     } else if (r.status === 204) {
       f.frame?.close();
       f.frame = null;
+      drawRevision++;
     }
   } catch {
   } finally {
@@ -445,6 +458,7 @@ function paint(now) {
     if (Date.now() - f.time > 3000) {
       f.frame?.close();
       f.frame = null;
+      drawRevision++;
     }
     let tile = tiles.get(c.id);
     if (tile && seen) {
@@ -469,6 +483,7 @@ function paint(now) {
       let w = camera?.width || p.width,
         h = camera?.height || p.height;
       if (c.width !== w || c.height !== h) {
+        drawRevision++;
         c.width = w;
         c.height = h;
       }
@@ -550,6 +565,90 @@ async function png(file, frame) {
   change();
   build();
 }
+const liveMotion=true;
+const moveKeys=new Set(["KeyW","KeyS","KeyA","KeyD","KeyQ","KeyE","ArrowLeft","ArrowRight","ArrowUp","ArrowDown"]);
+const held=new Set();
+let pilot=null, lastStep=0, lastSent=0, fast=false, movingTimer, sending=false, pendingMove=null;
+
+async function sendMove(c){
+  if(!liveMotion) return;
+  const {id,x,y,z,yaw,pitch}=c;
+  pendingMove=JSON.stringify({id,x,y,z,yaw,pitch});
+  if(sending) return;
+  sending=true;
+  try {
+    while(pendingMove){
+      const packet=pendingMove;
+      pendingMove=null;
+      const response=await post("/motion",packet);
+      if(!response.ok && response.status!==409) {
+        error(T("Для плавного движения нужен CineStudio 0.7.0","Smooth motion requires CineStudio 0.7.0"));
+        break;
+      }
+    }
+  } catch { error(T("Нет связи · F10","Offline · F10")); }
+  finally { sending=false; }
+}
+
+function advance(now, final=false){
+  const c=pilot;
+  if(!c) return;
+  const dt=Math.max(0,Math.min(0.08,(now-lastStep)/1000));
+  lastStep=now;
+  const axis=(a,b)=>Number(held.has(a))-Number(held.has(b));
+  const turn=axis("ArrowRight","ArrowLeft"), tilt=axis("ArrowDown","ArrowUp");
+  const yaw=(c.yaw+turn*30*dt)*Math.PI/180;
+  const f=axis("KeyW","KeyS"), l=axis("KeyA","KeyD"), up=axis("KeyE","KeyQ");
+  const step=dt*c.speed*(fast?30:6)/Math.max(1,Math.hypot(f,l,up));
+  c.x+=(l*Math.cos(yaw)-f*Math.sin(yaw))*step;
+  c.z+=(f*Math.cos(yaw)+l*Math.sin(yaw))*step;
+  c.y+=up*step;
+  c.yaw+=turn*60*dt;
+  c.pitch=Math.max(-90,Math.min(90,c.pitch+tilt*60*dt));
+  if(final || now-lastSent>=30){
+    lastSent=now;
+    sendMove(c);
+  }
+}
+function stopFlight(event){
+  if(!pilot) return;
+  advance(performance.now(),true);
+  held.clear();
+  pilot=null;
+  clearInterval(movingTimer);
+  change();
+  if(event?.type!=="pointerdown" && tab===1 && !document.activeElement?.matches("input,select")) editor();
+}
+function fly(e,c){
+  if(!moveKeys.has(e.code) || e.altKey || e.ctrlKey || e.metaKey) return false;
+  e.preventDefault();
+  if(e.repeat || held.has(e.code)) return true;
+  if(pilot && pilot!==c) stopFlight();
+  const now=performance.now();
+  if(!pilot){
+    if(dirty) save();
+    pilot=c;
+    lastStep=now;
+    lastSent=0;
+    clearTimeout(timer);
+    movingTimer=setInterval(()=>advance(performance.now()),16);
+  } else advance(now);
+  fast=e.shiftKey;
+  held.add(e.code);
+  return true;
+}
+window.addEventListener("keyup",e=>{
+  if(!pilot) return;
+  fast=e.shiftKey;
+  if(!held.has(e.code)) return;
+  if(held.size===1) stopFlight();
+  else { advance(performance.now()); held.delete(e.code); }
+});
+window.addEventListener("keydown",e=>{ if(pilot) fast=e.shiftKey; });
+window.addEventListener("blur",stopFlight);
+window.addEventListener("pointerdown",stopFlight,true);
+document.addEventListener("visibilitychange",()=>{ if(document.hidden) stopFlight(); });
+
 function layout() {
   document.body.className = ui ? (wall ? "wall" : "") : "output";
   if (!ui) {
@@ -622,54 +721,7 @@ function layout() {
     if (e.target.matches("input,select")) return;
     if (tab === 1 && !wall) {
       let c = p.cameras.find((x) => x.id === cam) || p.cameras[0];
-      if (c?.mode === "free") {
-        let a = (c.yaw * Math.PI) / 180,
-          step = (e.shiftKey ? 1 : 0.2) * c.speed;
-        let u = Math.cos(a) * step,
-          v = Math.sin(a) * step;
-        switch (e.code) {
-          case "KeyW":
-            c.x -= v;
-            c.z += u;
-            break;
-          case "KeyS":
-            c.x += v;
-            c.z -= u;
-            break;
-          case "KeyA":
-            c.x += u;
-            c.z += v;
-            break;
-          case "KeyD":
-            c.x -= u;
-            c.z -= v;
-            break;
-          case "KeyQ":
-            c.y -= step;
-            break;
-          case "KeyE":
-            c.y += step;
-            break;
-          case "ArrowLeft":
-            c.yaw -= 2;
-            break;
-          case "ArrowRight":
-            c.yaw += 2;
-            break;
-          case "ArrowUp":
-            c.pitch = Math.max(-90, c.pitch - 2);
-            break;
-          case "ArrowDown":
-            c.pitch = Math.min(90, c.pitch + 2);
-            break;
-          default:
-            return;
-        }
-        e.preventDefault();
-        editor();
-        change();
-        return;
-      }
+      if(c?.mode==="free" && fly(e,c)) return;
     }
     if (e.altKey && p.scenes[+e.key - 1]) {
       e.preventDefault();
@@ -1062,6 +1114,9 @@ requestAnimationFrame(paint);
 
 
 
+
+
+
 }else{
 "use strict";
 const path = "/studio",
@@ -1141,7 +1196,7 @@ function change() {
   timer = setTimeout(save, 160);
 }
 async function save() {
-  if (saving || !dirty) return;
+  if (pilot || saving || !dirty) return;
   saving = true;
   dirty = false;
   try {
@@ -1189,8 +1244,9 @@ function normalize(data) {
   if (!data.draft && x.cameras.length) x.draft.layers = [box(x.cameras[0].id)];
   return x;
 }
+let assetToken=null;
 async function refresh() {
-  if (dirty || saving || drag) return;
+  if (pilot || dirty || saving || drag) return;
   try {
     let r = await projectRead();
     if (r.status === 304) {
@@ -1199,11 +1255,13 @@ async function refresh() {
     }
     if (!r.ok) throw Error();
     let data = await r.json();
-    if (dirty || saving || drag) return;
+    if (pilot || dirty || saving || drag) return;
     ver = r.headers.get("X-Version");
+    const token=r.headers.get("X-Assets");
+    if(!ui && token && token===assetToken && !data.images && p) data.images=p.images;
+    else { assets.clear(); cutouts.clear(); }
+    assetToken=token;
     p = normalize(data);
-    assets.clear();
-    cutouts.clear();
     for (let [id, f] of feeds)
       if (!p.cameras.some((c) => c.id === id)) {
         f.frame?.close?.();
@@ -1217,6 +1275,7 @@ async function refresh() {
 function image(id) {
   if (!assets.has(id) && /^data:image\/png;base64,/.test(p.images[id])) {
     let a = new Image();
+    a.onload=()=>drawRevision++;
     a.src = p.images[id];
     assets.set(id, a);
   }
@@ -1314,9 +1373,10 @@ function draw(c, s) {
             g.restore();
             continue;
           }
-          scratch.width = Math.max(1, Math.round(w));
-          scratch.height = Math.max(1, Math.round(h));
+          const sw=Math.max(1,Math.round(w)), sh=Math.max(1,Math.round(h));
+          if(scratch.width!==sw || scratch.height!==sh){ scratch.width=sw; scratch.height=sh; }
           ctx = scratch.getContext("2d");
+          ctx.clearRect(0,0,sw,sh);
           x = y = 0;
         }
         ctx.save();
@@ -1342,10 +1402,11 @@ function draw(c, s) {
 const scratch = canvas(1, 1),
   stage = canvas(1, 1);
 let shown,
-  hasProgram = false;
+  hasProgram = false, drawRevision=0, shownRevision=-1, shownProgram=null, shownCanvas=null;
 function renderProgram(c) {
   if (p.black) {
     hasProgram = false;
+    shownProgram=null;
     draw(c, scene());
     return;
   }
@@ -1357,16 +1418,21 @@ function renderProgram(c) {
     start = performance.now();
     shown = p.take;
   }
-  draw(stage, p.program);
   let g = c.getContext("2d"),
     W = c.width,
     H = c.height,
     t = Math.min(1, (performance.now() - start) / Math.max(1, p.duration));
   if (!previous || t >= 1 || p.transition === "Cut") {
-    g.drawImage(stage, 0, 0);
+    // OBS can repaint at 60 Hz even when the game has no new picture yet.
+    if(!ui && !previous && shownProgram===p.program && shownCanvas===c && shownRevision===drawRevision) return;
+    draw(c,p.program);
+    shownProgram=p.program;
+    shownCanvas=c;
+    shownRevision=drawRevision;
     previous = null;
     return;
   }
+  draw(stage,p.program);
   g.save();
   g.drawImage(previous, 0, 0);
   if (p.transition === "Slide") g.drawImage(stage, (1 - t) * W, 0);
@@ -1459,6 +1525,7 @@ function paint(now) {
       let w = camera?.width || p.width,
         h = camera?.height || p.height;
       if (c.width !== w || c.height !== h) {
+        drawRevision++;
         c.width = w;
         c.height = h;
       }
@@ -1540,6 +1607,90 @@ async function png(file, frame) {
   change();
   build();
 }
+const liveMotion=false;
+const moveKeys=new Set(["KeyW","KeyS","KeyA","KeyD","KeyQ","KeyE","ArrowLeft","ArrowRight","ArrowUp","ArrowDown"]);
+const held=new Set();
+let pilot=null, lastStep=0, lastSent=0, fast=false, movingTimer, sending=false, pendingMove=null;
+
+async function sendMove(c){
+  if(!liveMotion) return;
+  const {id,x,y,z,yaw,pitch}=c;
+  pendingMove=JSON.stringify({id,x,y,z,yaw,pitch});
+  if(sending) return;
+  sending=true;
+  try {
+    while(pendingMove){
+      const packet=pendingMove;
+      pendingMove=null;
+      const response=await post("/motion",packet);
+      if(!response.ok && response.status!==409) {
+        error(T("Для плавного движения нужен CineStudio 0.7.0","Smooth motion requires CineStudio 0.7.0"));
+        break;
+      }
+    }
+  } catch { error(T("Нет связи · F10","Offline · F10")); }
+  finally { sending=false; }
+}
+
+function advance(now, final=false){
+  const c=pilot;
+  if(!c) return;
+  const dt=Math.max(0,Math.min(0.08,(now-lastStep)/1000));
+  lastStep=now;
+  const axis=(a,b)=>Number(held.has(a))-Number(held.has(b));
+  const turn=axis("ArrowRight","ArrowLeft"), tilt=axis("ArrowDown","ArrowUp");
+  const yaw=(c.yaw+turn*30*dt)*Math.PI/180;
+  const f=axis("KeyW","KeyS"), l=axis("KeyA","KeyD"), up=axis("KeyE","KeyQ");
+  const step=dt*c.speed*(fast?30:6)/Math.max(1,Math.hypot(f,l,up));
+  c.x+=(l*Math.cos(yaw)-f*Math.sin(yaw))*step;
+  c.z+=(f*Math.cos(yaw)+l*Math.sin(yaw))*step;
+  c.y+=up*step;
+  c.yaw+=turn*60*dt;
+  c.pitch=Math.max(-90,Math.min(90,c.pitch+tilt*60*dt));
+  if(final || now-lastSent>=30){
+    lastSent=now;
+    sendMove(c);
+  }
+}
+function stopFlight(event){
+  if(!pilot) return;
+  advance(performance.now(),true);
+  held.clear();
+  pilot=null;
+  clearInterval(movingTimer);
+  change();
+  if(event?.type!=="pointerdown" && tab===1 && !document.activeElement?.matches("input,select")) editor();
+}
+function fly(e,c){
+  if(!moveKeys.has(e.code) || e.altKey || e.ctrlKey || e.metaKey) return false;
+  e.preventDefault();
+  if(e.repeat || held.has(e.code)) return true;
+  if(pilot && pilot!==c) stopFlight();
+  const now=performance.now();
+  if(!pilot){
+    if(dirty) save();
+    pilot=c;
+    lastStep=now;
+    lastSent=0;
+    clearTimeout(timer);
+    movingTimer=setInterval(()=>advance(performance.now()),16);
+  } else advance(now);
+  fast=e.shiftKey;
+  held.add(e.code);
+  return true;
+}
+window.addEventListener("keyup",e=>{
+  if(!pilot) return;
+  fast=e.shiftKey;
+  if(!held.has(e.code)) return;
+  if(held.size===1) stopFlight();
+  else { advance(performance.now()); held.delete(e.code); }
+});
+window.addEventListener("keydown",e=>{ if(pilot) fast=e.shiftKey; });
+window.addEventListener("blur",stopFlight);
+window.addEventListener("pointerdown",stopFlight,true);
+document.addEventListener("visibilitychange",()=>{ if(document.hidden) stopFlight(); });
+
 function layout() {
   document.body.className = ui ? (wall ? "wall" : "") : "output";
   if (!ui) {
@@ -1551,7 +1702,7 @@ function layout() {
   let h = $("header");
  btn(h,T("Подключить Minecraft","Connect Minecraft"),async()=>{if(dirty)await save(); if(!dirty&&!saving)location.assign(local+"/pair")},"take");
  btn(h,T("Локальный пульт ↗","Local studio ↗"),()=>window.open(local+"/studio","_blank","noopener"));
- let note=el("div",h,T("Редактор схем • Камеры обозначены цветом. Проект хранится в браузере. Для эфира запустите CineStudio 0.6.0, нажмите F6 в игре и подключите Minecraft на этом ПК.","Layout editor • Colors represent cameras. Projects stay in this browser. Start CineStudio 0.6.0 with F6 and connect Minecraft on this PC."));note.style.width="100%";note.style.color="#aac1d4";
+ let note=el("div",h,T("Редактор схем • Камеры обозначены цветом. Проект хранится в браузере. Для эфира запустите CineStudio 0.7.0, нажмите F6 в игре и подключите Minecraft на этом ПК.","Layout editor • Colors represent cameras. Projects stay in this browser. Start CineStudio 0.7.0 with F6 and connect Minecraft on this PC."));note.style.width="100%";note.style.color="#aac1d4";
   
   btn(h, "RU / EN", () => {
     localStorage.lang = ru ? "en" : "ru";
@@ -1615,54 +1766,7 @@ function layout() {
     if (e.target.matches("input,select")) return;
     if (tab === 1 && !wall) {
       let c = p.cameras.find((x) => x.id === cam) || p.cameras[0];
-      if (c?.mode === "free") {
-        let a = (c.yaw * Math.PI) / 180,
-          step = (e.shiftKey ? 1 : 0.2) * c.speed;
-        let u = Math.cos(a) * step,
-          v = Math.sin(a) * step;
-        switch (e.code) {
-          case "KeyW":
-            c.x -= v;
-            c.z += u;
-            break;
-          case "KeyS":
-            c.x += v;
-            c.z -= u;
-            break;
-          case "KeyA":
-            c.x += u;
-            c.z += v;
-            break;
-          case "KeyD":
-            c.x -= u;
-            c.z -= v;
-            break;
-          case "KeyQ":
-            c.y -= step;
-            break;
-          case "KeyE":
-            c.y += step;
-            break;
-          case "ArrowLeft":
-            c.yaw -= 2;
-            break;
-          case "ArrowRight":
-            c.yaw += 2;
-            break;
-          case "ArrowUp":
-            c.pitch = Math.max(-90, c.pitch - 2);
-            break;
-          case "ArrowDown":
-            c.pitch = Math.min(90, c.pitch + 2);
-            break;
-          default:
-            return;
-        }
-        e.preventDefault();
-        editor();
-        change();
-        return;
-      }
+      if(c?.mode==="free" && fly(e,c)) return;
     }
     if (e.altKey && p.scenes[+e.key - 1]) {
       e.preventDefault();
@@ -1998,6 +2102,9 @@ setInterval(() => {
   if (dirty && !saving) save();
 }, 1500);
 requestAnimationFrame(paint);
+
+
+
 
 
 
