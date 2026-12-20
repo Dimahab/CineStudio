@@ -364,7 +364,7 @@ function visibleCameras(scene) {
   }
   return ids;
 }
-let culling=localStorage.getItem("cine.culling")||"auto";
+
 const visibleTiles=new Set();
 const observer=ui?new IntersectionObserver(entries=>{
   for(const entry of entries){
@@ -385,12 +385,19 @@ async function pull(c, f, tier) {
     let r = await fromGame("/frame/" + c.id + (tier==="full"?"":"?tier="+tier), f.frame && f.version ? {headers:{"If-None-Match":f.version}} : {});
     if(r.status===304){ f.time=Date.now(); return; }
     if (r.status === 200) {
+      const received=performance.now();
       let frame = await createImageBitmap(await r.blob());
       f.frame?.close();
       f.frame = frame;
       drawRevision++;
       f.version = r.headers.get("X-Version");
       f.rate = r.headers.get("X-FPS");
+      if(!ui) {
+        const sample=Number(r.headers.get("X-Capture-Age"));
+        const ready=performance.now();
+        f.decodedAt=ready;
+        f.age=sample+ready-received;
+      }
       f.time = Date.now();
     } else if (r.status === 204) {
       f.frame?.close();
@@ -419,7 +426,7 @@ function paint(now) {
   let source = path === "/composite" ? p.composite : p.program;
   // CULL_START
   if(ui && document.hidden)return;
-  const fullMode=ui&&culling==="all";
+
   const paused=!solo&&path!=="/composite"&&(p.black||(p.freeze&&hasProgram));
   const live=solo?new Set([solo]):paused||wall||(ui&&!inView($("#pg")))?new Set():visibleCameras(source);
   const preview=ui&&!wall&&inView($("#pv"))?visibleCameras(p.draft):new Set();
@@ -427,7 +434,8 @@ function paint(now) {
     const card=tiles.get(c.id);
     const enlarged=card&&card===document.fullscreenElement;
     const seen=card&&visibleTiles.has(card)&&(!document.fullscreenElement||enlarged||document.fullscreenElement===document.documentElement);
-    const tier=fullMode||live.has(c.id)||enlarged?"full":preview.has(c.id)?"preview":seen&&(wall||culling!=="eco")?(wall?"preview":"tile"):null;
+    const compact=seen && card.clientWidth*devicePixelRatio<=720;
+    const tier=live.has(c.id)||enlarged?"full":preview.has(c.id)?"preview":seen?(compact?"tile":"preview"):null;
     if(!tier){
       let cached=feeds.get(c.id);
       if(cached){ cached.tier=null; clearTimeout(cached.timer); }
@@ -492,6 +500,19 @@ function paint(now) {
   if (solo) draw(pg, { layers: [box(solo)] });
   else if (path === "/composite") draw(pg, source);
   else renderProgram(pg);
+  if(!ui) for(const f of feeds.values()){
+    if(f.frame && f.displayed!==f.version && f.decodedAt){
+      f.displayed=f.version;
+      const drawn=performance.now();
+      f.outputAgeMs=f.age+drawn-f.decodedAt;
+      f.drawn=(f.drawn||0)+1;
+      f.since??=drawn;
+      if(drawn-f.since>=1000){
+        f.outputFps=f.drawn*1000/(drawn-f.since);
+        f.since=drawn; f.drawn=0;
+      }
+    }
+  }
 }
 function choose(s) {
   p.draft = clone(s);
@@ -784,18 +805,6 @@ function build() {
     btn(a, "⧉  /" + s, () => copy("/" + s));
     btn(a, "↗  " + s, () => window.open(gameBase + "/" + s, "_blank", "popup,width=1920,height=1080"));
   }
-  // CULL_CONTROL
-  if(!wall){
-    const l=el("label",nav,T("Кулинг","Culling"));
-    const mode=el("select",l);
-    mode.id="culling";
-    for(const [value,name] of [["auto",T("Авто","Auto")],["eco",T("Только эфир и Preview","Program & Preview")],["all",T("Все камеры","All cameras")]]){
-      el("option",mode,name).value=value;
-    }
-    mode.value=culling;
-    mode.onchange=()=>{culling=mode.value;localStorage.setItem("cine.culling",culling)};
-  }
-  // CULL_CONTROL_END
   btn(nav, "CUT", () => take("Cut"));
   btn(nav, "AUTO", () => take(p.effect));
   btn(nav, "TAKE", () => take("Cut"), "take");
@@ -1107,15 +1116,6 @@ setInterval(() => {
   if (dirty && !saving) save();
 }, 1500);
 requestAnimationFrame(paint);
-
-
-
-
-
-
-
-
-
 
 }else{
 "use strict";
@@ -1468,7 +1468,7 @@ function visibleCameras(scene) {
   }
   return ids;
 }
-let culling=localStorage.getItem("cine.culling")||"auto";
+
 const visibleTiles=new Set();
 const observer=ui?new IntersectionObserver(entries=>{
   for(const entry of entries){
@@ -1534,6 +1534,19 @@ function paint(now) {
   if (solo) draw(pg, { layers: [box(solo)] });
   else if (path === "/composite") draw(pg, source);
   else renderProgram(pg);
+  if(!ui) for(const f of feeds.values()){
+    if(f.frame && f.displayed!==f.version && f.decodedAt){
+      f.displayed=f.version;
+      const drawn=performance.now();
+      f.outputAgeMs=f.age+drawn-f.decodedAt;
+      f.drawn=(f.drawn||0)+1;
+      f.since??=drawn;
+      if(drawn-f.since>=1000){
+        f.outputFps=f.drawn*1000/(drawn-f.since);
+        f.since=drawn; f.drawn=0;
+      }
+    }
+  }
 }
 function choose(s) {
   p.draft = clone(s);
@@ -1702,7 +1715,7 @@ function layout() {
   let h = $("header");
  btn(h,T("Подключить Minecraft","Connect Minecraft"),async()=>{if(dirty)await save(); if(!dirty&&!saving)location.assign(local+"/pair")},"take");
  btn(h,T("Локальный пульт ↗","Local studio ↗"),()=>window.open(local+"/studio","_blank","noopener"));
- let note=el("div",h,T("Редактор схем • Камеры обозначены цветом. Проект хранится в браузере. Для эфира запустите CineStudio 0.7.0, нажмите F6 в игре и подключите Minecraft на этом ПК.","Layout editor • Colors represent cameras. Projects stay in this browser. Start CineStudio 0.7.0 with F6 and connect Minecraft on this PC."));note.style.width="100%";note.style.color="#aac1d4";
+ let note=el("div",h,T("Редактор схем • Камеры обозначены цветом. Проект хранится в браузере. Для эфира запустите CineStudio 0.9.0, нажмите F6 в игре и подключите Minecraft на этом ПК.","Layout editor • Colors represent cameras. Projects stay in this browser. Start CineStudio 0.9.0 with F6 and connect Minecraft on this PC."));note.style.width="100%";note.style.color="#aac1d4";
   
   btn(h, "RU / EN", () => {
     localStorage.lang = ru ? "en" : "ru";
@@ -2102,14 +2115,5 @@ setInterval(() => {
   if (dirty && !saving) save();
 }, 1500);
 requestAnimationFrame(paint);
-
-
-
-
-
-
-
-
-
 
 }
