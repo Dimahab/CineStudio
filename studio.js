@@ -120,9 +120,9 @@ function normalize(data) {
       composite: scene(),
       scenes: [],
       images: {},
-      width: 1280,
-      height: 720,
-      fps: 30,
+      width: 1920,
+      height: 1080,
+      fps: 60,
       duration: 650,
       effect: "Crossfade",
       priority: 0,
@@ -370,11 +370,13 @@ function inView(element){
 async function pull(c, f, tier) {
   f.busy = true;
   try {
-    let r = await fromGame("/frame/" + c.id + (tier==="full"?"":"?tier="+tier));
+    let r = await fromGame("/frame/" + c.id + (tier==="full"?"":"?tier="+tier), f.frame && f.version ? {headers:{"If-None-Match":f.version}} : {});
+    if(r.status===304){ f.time=Date.now(); return; }
     if (r.status === 200) {
       let frame = await createImageBitmap(await r.blob());
       f.frame?.close();
       f.frame = frame;
+      f.version = r.headers.get("X-Version");
       f.rate = r.headers.get("X-FPS");
       f.time = Date.now();
     } else if (r.status === 204) {
@@ -389,7 +391,8 @@ async function pull(c, f, tier) {
 function paint(now) {
   requestAnimationFrame(paint);
   if (!p || now - lastPaint < 1000 / p.fps - 1) return;
-  lastPaint = now;
+  const period=1000/p.fps;
+  lastPaint = now-lastPaint>=2*period ? now : lastPaint+period;
   let solo = path.startsWith("/camera/") ? Number(path.split("/")[2]) : path === "/clean" ? p.priority : 0;
   let source = path === "/composite" ? p.composite : p.program;
   // CULL_START
@@ -412,16 +415,16 @@ function paint(now) {
       if(card&&card.dataset.tier!=="sleep"){
         card.dataset.tier="sleep";
         card.lastChild.textContent=c.name+" · "+T("Сон","Sleep");
-        card.firstChild.getContext("2d").clearRect(0,0,400,225);
+        card.firstChild.getContext("2d").clearRect(0,0,card.firstChild.width,card.firstChild.height);
         card.style.outline="";
       }
       continue;
     }
-    const cap=Math.min(c.fps,tier==="tile"?4:tier==="preview"?12:p.fps);
+    const cap=Math.min(c.fps,p.fps);
     // CULL_END
     if (!feeds.has(c.id)) feeds.set(c.id, { last: 0 });
     let f = feeds.get(c.id);
-    if (!f.busy && (tier!==f.tier || now - f.last >= 1000/cap-2)) {
+    if (!f.busy && (tier!==f.tier || cap===p.fps || now - f.last >= 1000/cap-2)) {
       f.last = now;
       f.tier=tier;
       pull(c, f, tier);
@@ -435,10 +438,8 @@ function paint(now) {
       if(tile.dataset.tier!==tier || tile.rendered!==f.frame){
         tile.dataset.tier=tier;
         tile.rendered=f.frame;
-        if(enlarged && tile.firstChild.width!==c.width){
+        if(tier!=="layout" && (tile.firstChild.width!==c.width || tile.firstChild.height!==c.height)){
           tile.firstChild.width=c.width;tile.firstChild.height=c.height;
-        }else if(!enlarged && tile.firstChild.width!==400){
-          tile.firstChild.width=400;tile.firstChild.height=225;
         }
         draw(tile.firstChild, { layers: [box(c.id)] });
       }
@@ -715,7 +716,7 @@ function build() {
   el("h3", a, "OBS");
   for (let s of ["program", "composite", "clean"]) {
     btn(a, "⧉  /" + s, () => copy("/" + s));
-    btn(a, "↗  " + s, () => window.open(gameBase + "/" + s, "_blank", "popup,width=1280,height=720"));
+    btn(a, "↗  " + s, () => window.open(gameBase + "/" + s, "_blank", "popup,width=1920,height=1080"));
   }
   // CULL_CONTROL
   if(!wall){
@@ -1044,6 +1045,8 @@ requestAnimationFrame(paint);
 
 
 
+
+
 }else{
 "use strict";
 const path = "/studio",
@@ -1097,7 +1100,7 @@ const error = (m) => {
   if (ui) $("#msg").textContent = m;
 };
 const local="http://127.0.0.1:8765";
-function makeCam(id){return {id,name:"CAM "+id,x:0,y:64,z:0,yaw:0,pitch:0,roll:0,fov:70,width:960,height:540,fps:12,hud:false,mode:"fixed",radius:6,speed:1,keys:[],loop:true,entity:0,hideClouds:false,hideParticles:false,quality:80}}
+function makeCam(id){return {id,name:"CAM "+id,x:0,y:64,z:0,yaw:0,pitch:0,roll:0,fov:70,width:1920,height:1080,fps:60,hud:false,mode:"fixed",radius:6,speed:1,keys:[],loop:true,entity:0,hideClouds:false,hideParticles:false,quality:80}}
 const database=new Promise((ok,no)=>{
  const req=indexedDB.open("cinestudio-"+location.pathname,1);
  req.onupgradeneeded=()=>req.result.createObjectStore("project");
@@ -1115,6 +1118,7 @@ async function post(url,body){
  await new Promise((ok,no)=>{let t=db.transaction("project","readwrite");t.objectStore("project").put(body,"current");t.oncomplete=ok;t.onabort=()=>no(t.error)});
  return new Response("saved")
 }
+
 
 function change() {
   dirty = true;
@@ -1150,9 +1154,9 @@ function normalize(data) {
       composite: scene(),
       scenes: [],
       images: {},
-      width: 1280,
-      height: 720,
-      fps: 30,
+      width: 1920,
+      height: 1080,
+      fps: 60,
       duration: 650,
       effect: "Crossfade",
       priority: 0,
@@ -1400,7 +1404,8 @@ function inView(element){
 function paint(now) {
   requestAnimationFrame(paint);
   if (!p || now - lastPaint < 1000 / p.fps - 1) return;
-  lastPaint = now;
+  const period=1000/p.fps;
+  lastPaint = now-lastPaint>=2*period ? now : lastPaint+period;
   let solo = path.startsWith("/camera/") ? Number(path.split("/")[2]) : path === "/clean" ? p.priority : 0;
   let source = path === "/composite" ? p.composite : p.program;
   for(let c of p.cameras){
@@ -1421,10 +1426,8 @@ function paint(now) {
       { const tier="layout",enlarged=false;
         tile.dataset.tier=tier;
         tile.rendered=f.frame;
-        if(enlarged && tile.firstChild.width!==c.width){
+        if(tier!=="layout" && (tile.firstChild.width!==c.width || tile.firstChild.height!==c.height)){
           tile.firstChild.width=c.width;tile.firstChild.height=c.height;
-        }else if(!enlarged && tile.firstChild.width!==400){
-          tile.firstChild.width=400;tile.firstChild.height=225;
         }
         draw(tile.firstChild, { layers: [box(c.id)] });
       }
@@ -1532,7 +1535,7 @@ function layout() {
   let h = $("header");
  btn(h,T("Подключить Minecraft","Connect Minecraft"),async()=>{if(dirty)await save(); if(!dirty&&!saving)location.assign(local+"/pair")},"take");
  btn(h,T("Локальный пульт ↗","Local studio ↗"),()=>window.open(local+"/studio","_blank","noopener"));
- let note=el("div",h,T("Редактор схем • Камеры обозначены цветом. Проект хранится в браузере. Для эфира запустите CineStudio 0.4.0, нажмите F6 в игре и подключите Minecraft на этом ПК.","Layout editor • Colors represent cameras. Projects stay in this browser. Start CineStudio 0.4.0 with F6 and connect Minecraft on this PC."));note.style.width="100%";note.style.color="#aac1d4";
+ let note=el("div",h,T("Редактор схем • Камеры обозначены цветом. Проект хранится в браузере. Для эфира запустите CineStudio 0.5.0, нажмите F6 в игре и подключите Minecraft на этом ПК.","Layout editor • Colors represent cameras. Projects stay in this browser. Start CineStudio 0.5.0 with F6 and connect Minecraft on this PC."));note.style.width="100%";note.style.color="#aac1d4";
   
   btn(h, "RU / EN", () => {
     localStorage.lang = ru ? "en" : "ru";
@@ -1979,6 +1982,8 @@ setInterval(() => {
   if (dirty && !saving) save();
 }, 1500);
 requestAnimationFrame(paint);
+
+
 
 
 
