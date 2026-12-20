@@ -369,6 +369,7 @@ function inView(element){
 }
 async function pull(c, f, tier) {
   f.busy = true;
+  f.last=performance.now();
   try {
     let r = await fromGame("/frame/" + c.id + (tier==="full"?"":"?tier="+tier), f.frame && f.version ? {headers:{"If-None-Match":f.version}} : {});
     if(r.status===304){ f.time=Date.now(); return; }
@@ -386,6 +387,14 @@ async function pull(c, f, tier) {
   } catch {
   } finally {
     f.busy = false;
+    if(f.frame && f.version && f.cap>=30){
+      clearTimeout(f.timer);
+      f.timer=setTimeout(()=>{
+        const now=performance.now();
+        if(!f.busy && f.tier && now-f.seenAt<120 && !(ui&&document.hidden)
+            && now-f.last>=1000/f.cap-1) pull(c,f,f.tier);
+      }, Math.max(0,1000/f.cap-(performance.now()-f.last)));
+    }
   }
 }
 function paint(now) {
@@ -408,6 +417,7 @@ function paint(now) {
     const tier=fullMode||live.has(c.id)||enlarged?"full":preview.has(c.id)?"preview":seen&&(wall||culling!=="eco")?(wall?"preview":"tile"):null;
     if(!tier){
       let cached=feeds.get(c.id);
+      if(cached){ cached.tier=null; clearTimeout(cached.timer); }
       if(cached?.frame && now-cached.last>2500){
         cached.frame.close();
         cached.frame=null;
@@ -424,9 +434,12 @@ function paint(now) {
     // CULL_END
     if (!feeds.has(c.id)) feeds.set(c.id, { last: 0 });
     let f = feeds.get(c.id);
-    if (!f.busy && (tier!==f.tier || cap===p.fps || now - f.last >= 1000/cap-2)) {
-      f.last = now;
-      f.tier=tier;
+    const changed=tier!==f.tier;
+    f.seenAt=performance.now();
+    f.tier=tier;
+    f.cap=cap;
+    if (!f.busy && (changed || f.seenAt-f.last>=1000/cap-1)) {
+      clearTimeout(f.timer);
       pull(c, f, tier);
     }
     if (Date.now() - f.time > 3000) {
@@ -443,7 +456,8 @@ function paint(now) {
         }
         draw(tile.firstChild, { layers: [box(c.id)] });
       }
-      tile.lastChild.textContent = c.name + "   ·   " + (f.frame ? f.rate + " FPS" : "—");
+      const label = c.name + "   ·   " + (f.frame ? f.rate + " FPS" : "—");
+      if(tile.lastChild.textContent!==label) tile.lastChild.textContent=label;
       tile.style.outline = p.program.layers.some((l) => l.id === c.id) ? "2px solid #ff5269" : "";
     }
   }
@@ -1047,6 +1061,7 @@ requestAnimationFrame(paint);
 
 
 
+
 }else{
 "use strict";
 const path = "/studio",
@@ -1431,7 +1446,8 @@ function paint(now) {
         }
         draw(tile.firstChild, { layers: [box(c.id)] });
       }
-      tile.lastChild.textContent = c.name + "   ·   " + T("Схема","Layout");
+      const label = c.name + "   ·   " + T("Схема","Layout");
+      if(tile.lastChild.textContent!==label) tile.lastChild.textContent=label;
       tile.style.outline = p.program.layers.some((l) => l.id === c.id) ? "2px solid #ff5269" : "";
     }
   }
@@ -1535,7 +1551,7 @@ function layout() {
   let h = $("header");
  btn(h,T("Подключить Minecraft","Connect Minecraft"),async()=>{if(dirty)await save(); if(!dirty&&!saving)location.assign(local+"/pair")},"take");
  btn(h,T("Локальный пульт ↗","Local studio ↗"),()=>window.open(local+"/studio","_blank","noopener"));
- let note=el("div",h,T("Редактор схем • Камеры обозначены цветом. Проект хранится в браузере. Для эфира запустите CineStudio 0.5.0, нажмите F6 в игре и подключите Minecraft на этом ПК.","Layout editor • Colors represent cameras. Projects stay in this browser. Start CineStudio 0.5.0 with F6 and connect Minecraft on this PC."));note.style.width="100%";note.style.color="#aac1d4";
+ let note=el("div",h,T("Редактор схем • Камеры обозначены цветом. Проект хранится в браузере. Для эфира запустите CineStudio 0.6.0, нажмите F6 в игре и подключите Minecraft на этом ПК.","Layout editor • Colors represent cameras. Projects stay in this browser. Start CineStudio 0.6.0 with F6 and connect Minecraft on this PC."));note.style.width="100%";note.style.color="#aac1d4";
   
   btn(h, "RU / EN", () => {
     localStorage.lang = ru ? "en" : "ru";
@@ -1982,6 +1998,7 @@ setInterval(() => {
   if (dirty && !saving) save();
 }, 1500);
 requestAnimationFrame(paint);
+
 
 
 
